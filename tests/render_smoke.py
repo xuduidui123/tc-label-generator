@@ -12,7 +12,7 @@ from rules import ALL_TYPES, build_plan
 from test_regressions import sample
 
 rows=[sample(),sample(PO号='999123',CEORMSNO='2005101001984',SKU='123456789'),
-      sample(PO号='520123',内盒装量='',产品品名='长品名',产品英文名='F&F Home Acacia Wooden Tray with 3 bowls black'),
+      sample(PO号='520123',内盒装量='',是否要做BD='N',产品品名='长品名',产品英文名='F&F Home Acacia Wooden Tray with 3 bowls black'),
       sample(ITF='05063446647500',EAN='5063446647500')]
 df = pd.DataFrame(rows)
 plan = build_plan(df, ALL_TYPES)

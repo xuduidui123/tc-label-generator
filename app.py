@@ -37,7 +37,8 @@ check_password()
 
 
 from engine import build_blank_template, load_cdu_df_bundled, run_all, preview_pdf
-from rules import ALL_TYPES, TYPE_LABELS, TAPE_LOOKUP, cdu_df_to_map, preflight, build_plan, input_fingerprint
+from cdu_store import cloud_configured, load_settings, save_settings
+from rules import CDU_COLS, enrich_row, requested_kinds, safe_str, is_yes, is_neg, ALL_TYPES, TYPE_LABELS, TAPE_LOOKUP, cdu_df_to_map, preflight, build_plan, input_fingerprint
 
 # UI（v2：网页粘贴原始数据 + 公式后台化 + CDU 按 ITF 自动匹配）
 # ==========================================
@@ -66,48 +67,41 @@ def _clean_input_df(df):
 
 
 st.title("📦 Tesco 标贴与纸箱生成系统")
-st.caption("Made By Sherry ｜ 仅供 Suncha 内部使用 ｜ v3 · 体检拦截 + 批次核对")
+st.caption("Made By Sherry ｜ 仅供 Suncha 内部使用 ｜ v4 · CDU 记忆确认 + 生产前检查")
 
-# ---- CDU 清单（D）：按 ITF 自动匹配 ----
-if "cdu_df" not in st.session_state:
-    st.session_state.cdu_df = load_cdu_df_bundled()
+# Load on every rerun so another session's saved products are visible.
+try:
+    cdu_map = cdu_df_to_map(load_cdu_df_bundled())
+    cdu_map.update(load_settings())
+except Exception as exc:
+    st.error(f"读取已保存 CDU 设置失败：{exc}。请恢复设置后重试。")
+    st.stop()
 with st.sidebar:
-    st.header("🏷️ CDU 清单")
-    st.caption("按 ITF 自动匹配：哪些产品外箱/内盒直接接触 CDU。填 Y 的会在标签上加印 CDU 文案。")
+    st.header("🏷️ 已记忆的 CDU 设置")
+    st.caption("本批次产品在主页面确认；这里可导入或备份全部设置。Y=直接接触，N=不直接接触。")
     cdu_up = st.file_uploader("导入 CDU 清单 CSV", type=["csv"], key="cdu_up")
-    if cdu_up is not None:
+    if st.button("保存导入的 CDU 清单", disabled=cdu_up is None):
         try:
-            upload_key = hashlib.sha256(cdu_up.getvalue()).hexdigest()
-            if st.session_state.get("cdu_upload_key") != upload_key:
-                imported = pd.read_csv(cdu_up, dtype=str).fillna("")
-                missing = {"ITF", "外箱接触CDU", "内盒接触CDU"} - set(imported.columns)
-                if missing: raise ValueError("缺少列：" + "、".join(sorted(missing)))
-                st.session_state.cdu_df = imported
-                st.session_state.cdu_upload_key = upload_key
-                st.session_state.pop("cdu_editor", None)
-            st.success("CDU 清单已导入。")
-        except Exception as e:
-            st.error(f"导入失败：{e}")
-    cdu_edited = st.data_editor(
-        st.session_state.cdu_df, num_rows="dynamic", width="stretch", key="cdu_editor",
-        column_config={
-            "ITF": st.column_config.TextColumn("ITF", help="产品 ITF 条码值"),
-            "外箱接触CDU": st.column_config.SelectboxColumn("外箱接触CDU", options=["", "Y", "N"]),
-            "内盒接触CDU": st.column_config.SelectboxColumn("内盒接触CDU", options=["", "Y", "N"]),
-        })
-    st.download_button("⬇️ 导出当前 CDU 清单", cdu_edited.to_csv(index=False).encode("utf-8-sig"),
+            imported = pd.read_csv(cdu_up, dtype=str).fillna("")
+            save_settings(imported)
+            st.success("CDU 设置已保存。")
+            st.rerun()
+        except Exception as exc:
+            st.error(f"保存失败：{exc}")
+    remembered = pd.DataFrame([(k, *v) for k, v in sorted(cdu_map.items())], columns=CDU_COLS)
+    st.download_button("⬇️ 备份 CDU 清单", remembered.to_csv(index=False).encode("utf-8-sig"),
                        "cdu_list.csv", "text/csv", width="stretch")
-    st.caption("云端重启会还原为仓库内置版；新增/修改后请导出 CSV 重新提交仓库（或下次导入）。")
+    if cloud_configured():
+        st.success("CDU 云数据库已连接")
+        st.caption(f"已记忆 {len(cdu_map)} 个 ITF，设置独立于网站部署保存。")
+    else:
+        st.warning("当前使用本地存储。在 Streamlit Cloud 上，请配置云数据库后再保存长期设置。")
+        st.caption(f"已记忆 {len(cdu_map)} 个 ITF；云端重建可能丢失，请导出备份。")
     st.divider()
     st.download_button("⬇️ 下载空白 Excel 模板（备用）", data=build_blank_template(),
                        file_name="Tesco数据源模板.xlsx",
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                        width="stretch")
-try:
-    cdu_map = cdu_df_to_map(cdu_edited)
-except ValueError as exc:
-    st.error(f"CDU 清单有误：{exc}")
-    st.stop()
 
 # ---- 第一步：录入数据 ----
 st.markdown("**第一步：录入数据**（只填原始数据，公式/命名/条码等由系统自动算）")
@@ -146,6 +140,48 @@ if df is not None and len(df):
     cols = st.columns(4)
     selected = [t for i, t in enumerate(ALL_TYPES)
                 if cols[i].checkbox(TYPE_LABELS[t], value=True, key=f"chk_{t}")]
+
+    if "BD" in selected:
+        st.caption("BD 必填：14 位数字 ITF、外箱装量、内盒装量。装量须为正整数且能整除；无需 BD 的行请将「是否要做BD」填 N。内外装量相等时不生成 BD。")
+
+    # Keep confirmation next to production, for pasted rows and Excel uploads alike.
+    confirmation_rows = []
+    for idx, raw in df.iterrows():
+        row = enrich_row(raw, cdu_map)
+        if "inner" not in requested_kinds(row, selected):
+            continue
+        flag = row.get("内盒是否直接接触CDU")
+        choice = "是" if is_yes(flag) else "否" if is_neg(flag) else "待确认"
+        source = "本次填写" if safe_str(raw.get("内盒是否直接接触CDU")) else "已记忆" if choice != "待确认" else "待确认"
+        confirmation_rows.append({"数据行": idx, "产品品名": safe_str(row.get("产品品名")),
+                                  "ITF": safe_str(row.get("ITF")), "来源": source,
+                                  "内盒是否直接接触CDU": choice})
+    if confirmation_rows:
+        st.markdown("**内盒 CDU 确认**")
+        st.caption("请选择内盒是否直接接触 CDU：是＝加印 CDU 文案，否＝不加印。已记忆产品自动带出；可直接修改。保存后下次自动匹配。")
+        confirmation_key = "confirm_cdu_" + input_fingerprint(df, selected, {})[:16]
+        confirmations = st.data_editor(pd.DataFrame(confirmation_rows), hide_index=True,
+            width="stretch", key=confirmation_key,
+            disabled=["数据行", "产品品名", "ITF", "来源"],
+            column_config={"数据行": None, "内盒是否直接接触CDU": st.column_config.SelectboxColumn(
+                "内盒是否直接接触 CDU", options=["待确认", "是", "否"], required=True)})
+        updates = []
+        for _, item in confirmations.iterrows():
+            flag = {"是": "Y", "否": "N"}.get(item["内盒是否直接接触CDU"], "待确认")
+            df.loc[int(item["数据行"]), "内盒是否直接接触CDU"] = flag
+            key = safe_str(item["ITF"])
+            updates.append([key, cdu_map.get(key, ("", ""))[0], flag])
+        pending = sum(item[2] == "待确认" for item in updates)
+        if pending:
+            st.warning(f"还有 {pending} 行内盒 CDU 未确认，确认前不能生成。")
+        if st.button("保存本批次 CDU 设置，下次自动匹配", disabled=bool(pending)):
+            try:
+                if any(not item[0] for item in updates):
+                    raise ValueError("请先补全 ITF 号码")
+                save_settings(pd.DataFrame(updates, columns=CDU_COLS), inner_only=True)
+                st.success("CDU 设置已保存，下次输入相同 ITF 将自动带出。")
+            except Exception as exc:
+                st.error(f"CDU 设置未保存：{exc}")
 
     # 按所选类型体检（只勾选 ITF 时，只校验 ITF 所需字段，其余数据不必填/不报错）
     issues = preflight(df, selected, cdu_map) if selected else []

@@ -1,4 +1,9 @@
 import io
+import os
+import tempfile
+import sys
+from types import SimpleNamespace
+from unittest.mock import MagicMock
 import json
 import unittest
 import zipfile
@@ -17,7 +22,7 @@ def sample(**updates):
            'TPNB':'123456789', 'TPND':'012345678', 'ITF':'05063638227053',
            'EAN':'5063638226940', 'category':'Cook & Dining', '总外箱数':'10',
            '外箱装量':'12', '内盒装量':'4', '毛重':'2', '净重':'1',
-           '外箱长':'10', '外箱宽':'10', '外箱高':'10'}
+           '外箱长':'10', '外箱宽':'10', '外箱高':'10', '内盒是否直接接触CDU':'N'}
     row.update(updates)
     return row
 
@@ -45,9 +50,43 @@ class RuleTests(unittest.TestCase):
 
     def test_optional_inner_and_equal_quantity(self):
         for qty in ['', '12']:
-            row = sample(内盒装量=qty)
+            row = sample(内盒装量=qty, 是否要做BD='N' if qty == '' else '')
             self.assertEqual(self.issues(row), [])
             self.assertEqual(rules.requested_kinds(row, rules.ALL_TYPES), ['outer','itf_uk'])
+
+    def test_bd_missing_inputs_cannot_pass_preflight(self):
+        minimal = {'产品品名': '收纳盒', 'PO号': '380123'}
+        self.assertEqual({i['列'] for i in self.issues(minimal, ['BD'])},
+                         {'ITF', '外箱装量', '内盒装量'})
+        for field in ['ITF', '外箱装量', '内盒装量']:
+            for value in ['', None, '   ']:
+                with self.subTest(field=field, value=value):
+                    self.assertIn(field, {i['列'] for i in self.issues(sample(**{field: value}), ['BD'])})
+        self.assertEqual(self.issues({**minimal, '是否要做BD': 'N'}, ['BD']), [])
+        self.assertTrue(self.issues({**minimal, '是否要做BD': 'Y'}, ['BD']))
+
+    def test_bd_valid_inputs_and_bad_itf(self):
+        self.assertEqual(self.issues(sample(), ['BD']), [])
+        for itf in ['123', 'abcdefghijklmno']:
+            self.assertTrue(self.issues(sample(ITF=itf), ['BD']))
+        self.assertTrue(self.issues(sample(外箱装量='2'), ['BD']))
+
+    def test_inner_cdu_confirmation_and_printed_text(self):
+        row = sample(内盒是否直接接触CDU='')
+        self.assertIn('内盒是否直接接触CDU', {i['列'] for i in self.issues(row, ['内盒'])})
+        self.assertEqual(self.issues(row, ['ITF', 'BD']), [])
+        remembered = {row['ITF']: ('', 'Y')}
+        self.assertEqual(rules.preflight(pd.DataFrame([row]), ['内盒'], remembered), [])
+        self.assertEqual(rules.enrich_row(row, remembered)['有CDU加印文字内盒版'], rules._CDU)
+        row['内盒是否直接接触CDU'] = 'N'
+        self.assertNotIn('有CDU加印文字内盒版', rules.enrich_row(row, remembered))
+        row['内盒是否直接接触CDU'] = '待确认'
+        self.assertTrue(rules.preflight(pd.DataFrame([row]), ['内盒'], remembered))
+        self.assertEqual(self.issues(sample(内盒是否直接接触CDU='', 是否要做内盒='N'), ['内盒']), [])
+
+    def test_same_itf_conflicting_inner_cdu_is_blocked(self):
+        rows = [sample(内盒是否直接接触CDU='Y'), sample(内盒是否直接接触CDU='N')]
+        self.assertTrue(any('冲突' in i['问题'] for i in rules.preflight(pd.DataFrame(rows), ['内盒'])))
 
     def test_required_fields_depend_on_label(self):
         row = {'产品品名':'收纳盒','产品英文名':'Box','PO号':'380','ITF':'05063638227053',
@@ -126,6 +165,20 @@ class BatchTests(unittest.TestCase):
             with self.assertRaises(ValueError): engine.run_all(pd.DataFrame([sample(内盒装量='0')]),['BD'])
             fonts.assert_not_called()
 
+    def test_missing_bd_inputs_block_entire_batch_before_rendering(self):
+        rows = [sample(), {'产品品名': '收纳盒', 'PO号': '380123'}]
+        with patch.object(engine, '_install_fonts') as fonts, patch.object(engine, 'gen_bd') as render:
+            with self.assertRaisesRegex(ValueError, '数据体检未通过'):
+                engine.run_all(pd.DataFrame(rows), ['BD'])
+            fonts.assert_not_called()
+            render.assert_not_called()
+
+    def test_unconfirmed_inner_cdu_blocks_backend(self):
+        with patch.object(engine, '_install_fonts') as fonts:
+            with self.assertRaisesRegex(ValueError, '数据体检未通过'):
+                engine.run_all(pd.DataFrame([sample(内盒是否直接接触CDU='')]), ['内盒'])
+            fonts.assert_not_called()
+
     def test_failed_first_duplicate_retries_and_packages_only_success(self):
         calls=[]
         def render(*args):
@@ -151,6 +204,53 @@ class BatchTests(unittest.TestCase):
 
 
 class PageTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        env = patch.dict(os.environ, {'CDU_DB_PATH': str(Path(self.directory.name) / 'cdu.sqlite3'), 'CDU_DATABASE_URL': ''})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def test_cdu_save_and_new_session_automatic_match(self):
+        from streamlit.testing.v1 import AppTest
+        import cdu_store
+        app = str(Path(__file__).resolve().parents[1] / 'app.py')
+        at = AppTest.from_file(app)
+        at.session_state['input_df'] = pd.DataFrame([sample(内盒是否直接接触CDU='')])
+        at.run()
+        self.assertFalse(at.exception)
+        self.assertTrue(any('未确认' in warning.value for warning in at.warning))
+        self.assertTrue(next(b for b in at.button if b.label == '🚀 开始生成').disabled)
+        key = next(k for k in at.session_state.filtered_state if k.startswith('confirm_cdu_'))
+        at.session_state[key] = {'edited_rows': {0: {'内盒是否直接接触CDU': '是'}}, 'added_rows': [], 'deleted_rows': []}
+        at.run()
+        self.assertFalse(next(b for b in at.button if b.label == '🚀 开始生成').disabled)
+        # AppTest has no data-editor interaction API; submit its edit state again with the button event.
+        at.session_state[key] = {'edited_rows': {0: {'内盒是否直接接触CDU': '是'}}, 'added_rows': [], 'deleted_rows': []}
+        next(b for b in at.button if b.label == '保存本批次 CDU 设置，下次自动匹配').click().run()
+        self.assertFalse(at.exception)
+        self.assertEqual(cdu_store.load_settings()[sample()['ITF']], ('', 'Y'))
+        reopened = AppTest.from_file(app)
+        reopened.session_state['input_df'] = pd.DataFrame([sample(内盒是否直接接触CDU='')])
+        reopened.run()
+        self.assertFalse(reopened.exception)
+        self.assertFalse(reopened.error)
+        self.assertFalse(next(b for b in reopened.button if b.label == '🚀 开始生成').disabled)
+        self.assertIn('已记忆', str([table.value for table in reopened.dataframe]))
+
+    def test_bd_only_missing_inputs_disable_generate(self):
+        from streamlit.testing.v1 import AppTest
+        at = AppTest.from_file(str(Path(__file__).resolve().parents[1] / 'app.py')).run()
+        at.session_state['input_df'] = pd.DataFrame([{'产品品名': '收纳盒', 'PO号': '380123'}])
+        at.run()
+        for kind in ['外箱', '内盒', 'ITF']:
+            at.checkbox(key=f'chk_{kind}').uncheck()
+        at.run()
+        self.assertFalse(at.exception)
+        self.assertTrue(at.error)
+        self.assertFalse(any("数据体检通过" in message.value for message in at.success))
+        self.assertTrue(next(b for b in at.button if b.label == '🚀 开始生成').disabled)
+
     def test_page_smoke_and_stale_batch(self):
         from streamlit.testing.v1 import AppTest
         at=AppTest.from_file(str(Path(__file__).resolve().parents[1]/'app.py')).run()
@@ -164,6 +264,65 @@ class PageTests(unittest.TestCase):
         at.run()
         self.assertIsNone(at.session_state['batch'])
         self.assertFalse(at.exception)
+
+
+class CduStoreTests(unittest.TestCase):
+    def test_cloud_storage_selection_and_parameterized_writes(self):
+        import cdu_store
+        db = MagicMock()
+        db.execute.return_value.fetchall.return_value = [('05063638227053', 'Y', 'N')]
+        driver = SimpleNamespace(connect=MagicMock(return_value=db))
+        with patch.dict(os.environ, {'CDU_DATABASE_URL': 'postgresql://example/db'}), patch.dict(sys.modules, {'psycopg': driver}), patch.object(cdu_store.sqlite3, 'connect') as local:
+            self.assertEqual(cdu_store.load_settings(), {'05063638227053': ('Y', 'N')})
+            driver.connect.assert_called_with('postgresql://example/db', connect_timeout=10, sslmode='require')
+            cdu_store.save_settings(pd.DataFrame([['05063638227053', '', 'Y']], columns=rules.CDU_COLS), inner_only=True)
+            sql, values = db.execute.call_args.args
+            self.assertIn('VALUES (%s, %s, %s)', sql)
+            self.assertNotIn('outer_flag=excluded', sql)
+            self.assertEqual(values, ('05063638227053', '', 'Y'))
+            local.assert_not_called()
+            self.assertEqual(db.commit.call_count, 2)
+            self.assertEqual(db.close.call_count, 2)
+
+    def test_cloud_failure_never_falls_back_or_leaks_credentials(self):
+        import cdu_store
+        secret = 'postgresql://user:secret-password@example/db'
+        driver = SimpleNamespace(connect=MagicMock(side_effect=RuntimeError(secret)))
+        with patch.dict(os.environ, {'CDU_DATABASE_URL': secret}), patch.dict(sys.modules, {'psycopg': driver}), patch.object(cdu_store.sqlite3, 'connect') as local:
+            for action in [cdu_store.load_settings, lambda: cdu_store.save_settings(pd.DataFrame([['05063638227053', '', 'Y']], columns=rules.CDU_COLS))]:
+                with self.assertRaises(cdu_store.StorageError) as raised:
+                    action()
+                self.assertNotIn('secret-password', str(raised.exception))
+            local.assert_not_called()
+
+    def test_cloud_failed_write_rolls_back(self):
+        import cdu_store
+        db = MagicMock()
+        db.execute.side_effect = [None, RuntimeError('write failed')]
+        driver = SimpleNamespace(connect=MagicMock(return_value=db))
+        with patch.dict(os.environ, {'CDU_DATABASE_URL': 'postgresql://example/db'}), patch.dict(sys.modules, {'psycopg': driver}):
+            with self.assertRaises(cdu_store.StorageError):
+                cdu_store.save_settings(pd.DataFrame([['05063638227053', '', 'N']], columns=rules.CDU_COLS))
+            db.commit.assert_not_called()
+            db.rollback.assert_called_once()
+            db.close.assert_called_once()
+
+    def test_persistence_updates_and_invalid_import_are_atomic(self):
+        import cdu_store
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'cdu.sqlite3'
+            self.assertEqual(cdu_store.load_settings(path), {})
+            first, second = '05063638227053', '05063446647500'
+            def save(rows, **kwargs):
+                cdu_store.save_settings(pd.DataFrame(rows, columns=rules.CDU_COLS), path, **kwargs)
+            save([[first, 'Y', 'N'], [second, '', 'Y']])
+            save([[first, '', 'Y']], inner_only=True)
+            self.assertEqual(cdu_store.load_settings(path), {first: ('Y', 'Y'), second: ('', 'Y')})
+            with self.assertRaises(ValueError):
+                save([[first, 'N', 'N'], ['invalid', '', 'Y']])
+            with self.assertRaises(ValueError):
+                save([[first, '', 'N'], [first, '', 'Y']])
+            self.assertEqual(cdu_store.load_settings(path)[first], ('Y', 'Y'))
 
 
 if __name__=='__main__': unittest.main()

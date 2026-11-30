@@ -326,8 +326,9 @@ def build_blank_template():
         '只填原始数据，无需 Excel 公式；网站统一重算条码、尺寸、国家和文件名。',
         '绿色为数据；黄色为选择项。Y=生成，N=不生成，留空=按规则自动判断。',
         '数量必须为正整数；有内盒时，外箱装量必须能被内盒装量整除。',
-        '无内盒请留空内盒装量；内外装量相等也视为无内盒。',
+        '制作 BD 必须填写 ITF、外箱装量、内盒装量；无需 BD 请将是否要做BD填 N。',
         '号码列已按文本格式设置至第 501 行；不要转成数字以免丢失前导 0。',
+        '制作内盒须确认内盒是否直接接触CDU：Y=是，N=否；留空时尝试匹配已保存设置，未匹配则需在主页面确认。',
         '旧表中的公式结果与命名列会被忽略。体检通过后才能生成。',
     ], 1): notes.cell(i, 1, text)
     notes.column_dimensions['A'].width = 110
@@ -496,8 +497,7 @@ def gen_bd(row, work_dir, out_dir, profile):
     bd_val = safe_str(row.get("BD条码号"))
     name = resolved_name("bd", row)
     if not bd_val:
-        # 无内盒(装量相等)时 BD条码号 公式为空 → 该产品无 BD，跳过（非错误）
-        return [{"命名": name, "状态": "跳过", "说明": "无内盒或BD条码号为空，无需BD"}]
+        raise ValueError("BD条码号为空，请检查 ITF、外箱装量和内盒装量")
     bd_spaced = safe_str(row.get("BD条码号加空格", bd_val))
     validate_code128(bd_val, bd_spaced)
 

@@ -395,17 +395,22 @@ def _iss(idx, po, col, msg):
 
 def preflight(df, selected, cdu_map=None):
     issues = []
+    inner_cdu_flags = {}
     for idx, raw in df.iterrows():
         row = enrich_row(raw, cdu_map)
         po = safe_str(row.get("PO号"))
         kinds = requested_kinds(row, selected)
+        # Validate BD inputs before automatic no-inner filtering. Blank is unknown, not an exemption.
+        bd_requested = "BD" in selected and wants(row, "是否要做BD", True)
         def error(col, msg):
             issues.append(_iss(idx, po, col, msg))
         for col in SWITCH_COLUMNS:
             value = safe_str(raw.get(col))
+            if col == "内盒是否直接接触CDU" and value == "待确认":
+                continue
             if value and not (is_yes(value) or is_neg(value)):
                 error(col, "只允许 Y、N 或留空")
-        if not kinds:
+        if not kinds and not bd_requested:
             # Explicitly excluded rows are allowed; ambiguous automatic ITF selection is not.
             if "ITF" in selected and not derive_country(po) and not all(is_neg(row.get(c)) for c in ("是否需要ITF-UK", "是否需要ITF-CE")):
                 error("PO号", "无法判断 ITF UK/CE，请填有效 PO 前缀或手动选择版本")
@@ -424,13 +429,22 @@ def preflight(df, selected, cdu_map=None):
                 if positive_number(row.get("净重"), "净重") > positive_number(row.get("毛重"), "毛重"):
                     error("净重", "净重不能大于毛重")
             except ValueError: pass
-        if "inner" in kinds: required.update(["产品英文名", "category", "EAN"])
+        if "inner" in kinds:
+            required.update(["产品英文名", "category", "EAN", "ITF"])
+            if not (is_yes(row.get("内盒是否直接接触CDU")) or is_neg(row.get("内盒是否直接接触CDU"))):
+                error("内盒是否直接接触CDU", "待确认：请选择是或否，确认后才能生成内盒")
+            else:
+                key = _strip_spaces(safe_str(row.get("ITF")))
+                flag = is_yes(row.get("内盒是否直接接触CDU"))
+                if key in inner_cdu_flags and inner_cdu_flags[key] != flag:
+                    error("内盒是否直接接触CDU", "同一 ITF 的 CDU 设置冲突，请统一确认")
+                inner_cdu_flags[key] = flag
         if any(k.startswith("itf_") for k in kinds):
             required.update(["产品英文名", "ITF"])
             numeric.add("内盒装量" if safe_str(row.get("内盒装量")) else "外箱装量")
         if "itf_uk" in kinds: required.update(["TPNB", "TPND"])
         if "itf_ce" in kinds: required.add("CEORMSNO")
-        if "bd" in kinds:
+        if bd_requested:
             required.add("ITF")
             numeric.update(["外箱装量", "内盒装量"])
         if safe_str(row.get("内盒装量")) and any(k in kinds for k in ("outer", "inner", "bd")):
@@ -445,8 +459,8 @@ def preflight(df, selected, cdu_map=None):
         for col in sorted(numeric):
             try: positive_integer(row.get(col), col)
             except ValueError as exc: error(col, str(exc))
-        if "bd" in kinds and safe_str(row.get("BD条码号")):
-            try: validate_code128(row["BD条码号"], row["BD条码号加空格"])
+        if bd_requested and not no_inner(row):
+            try: validate_code128(safe_str(row.get("BD条码号")), safe_str(row.get("BD条码号加空格")))
             except ValueError as exc: error("BD条码号", str(exc))
     return issues
 
