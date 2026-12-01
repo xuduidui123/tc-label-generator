@@ -78,17 +78,54 @@ except Exception as exc:
     st.stop()
 with st.sidebar:
     st.header("🏷️ 已记忆的 CDU 设置")
-    st.caption("本批次产品在主页面确认；这里可导入或备份全部设置。Y=直接接触，N=不直接接触。")
-    cdu_up = st.file_uploader("导入 CDU 清单 CSV", type=["csv"], key="cdu_up")
-    if st.button("保存导入的 CDU 清单", disabled=cdu_up is None):
+    st.caption("直接在表格填写或粘贴：ITF 为 14 位号码；Y=直接接触 CDU，N=不接触，留空=待确认。填完点击保存，其他人下次打开也能自动带出。")
+    remembered = pd.DataFrame([(k, *v) for k, v in sorted(cdu_map.items())], columns=CDU_COLS)
+    # Stable editor input preserves unsaved changes across Streamlit reruns.
+    if "cdu_table_base" not in st.session_state:
+        st.session_state.cdu_table_base = remembered.copy()
+        st.session_state.cdu_table_snapshot = dict(cdu_map)
+    if st.session_state.pop("cdu_table_saved", False):
+        st.success("CDU 设置已保存。")
+    cdu_edited = st.data_editor(st.session_state.cdu_table_base, num_rows="dynamic",
+        height=260, width="stretch", hide_index=True, key="cdu_table_editor",
+        column_config={
+            "ITF": st.column_config.TextColumn("ITF", help="按文本填写 14 位数字，保留开头的 0"),
+            "外箱接触CDU": st.column_config.SelectboxColumn("外箱接触CDU", options=["", "Y", "N"]),
+            "内盒接触CDU": st.column_config.SelectboxColumn("内盒接触CDU", options=["", "Y", "N"]),
+        })
+    cdu_pending = False
+    cdu_table_error = None
+    cdu_changes = {}
+    try:
+        for _, item in cdu_edited.iterrows():
+            if not safe_str(item.get("ITF")) and any(safe_str(item.get(c)) for c in CDU_COLS[1:]):
+                raise ValueError("已选择 CDU 的行必须填写 ITF 号码")
+        edited_map = cdu_df_to_map(cdu_edited)
+        if set(st.session_state.cdu_table_snapshot) - set(edited_map):
+            raise ValueError("已保存的 ITF 请保留；无需 CDU 时将对应项改为 N。")
+        cdu_changes = {k: v for k, v in edited_map.items() if st.session_state.cdu_table_snapshot.get(k) != v}
+        cdu_pending = bool(cdu_changes)
+    except ValueError as exc:
+        cdu_table_error = str(exc)
+        cdu_pending = True
+        st.error(cdu_table_error)
+    if cdu_pending:
+        st.info("表格修改尚未保存，请先保存再生成标签。")
+    if st.button("保存 CDU 表格", disabled=not cdu_pending or cdu_table_error is not None):
         try:
-            imported = pd.read_csv(cdu_up, dtype=str).fillna("")
-            save_settings(imported)
-            st.success("CDU 设置已保存。")
-            st.rerun()
+            changes = pd.DataFrame([(k, *v) for k, v in cdu_changes.items()], columns=CDU_COLS)
+            save_settings(changes)
         except Exception as exc:
             st.error(f"保存失败：{exc}")
-    remembered = pd.DataFrame([(k, *v) for k, v in sorted(cdu_map.items())], columns=CDU_COLS)
+        else:
+            for key in ("cdu_table_base", "cdu_table_snapshot", "cdu_table_editor"):
+                st.session_state.pop(key, None)
+            st.session_state.cdu_table_saved = True
+            st.rerun()
+    if st.button("重新载入已保存设置", help="放弃表格中尚未保存的修改，并读取最新设置"):
+        for key in ("cdu_table_base", "cdu_table_snapshot", "cdu_table_editor"):
+            st.session_state.pop(key, None)
+        st.rerun()
     st.download_button("⬇️ 备份 CDU 清单", remembered.to_csv(index=False).encode("utf-8-sig"),
                        "cdu_list.csv", "text/csv", width="stretch")
     if cloud_configured():
@@ -174,7 +211,7 @@ if df is not None and len(df):
         pending = sum(item[2] == "待确认" for item in updates)
         if pending:
             st.warning(f"还有 {pending} 行内盒 CDU 未确认，确认前不能生成。")
-        if st.button("保存本批次 CDU 设置，下次自动匹配", disabled=bool(pending)):
+        if st.button("保存本批次 CDU 设置，下次自动匹配", disabled=bool(pending) or cdu_pending):
             try:
                 if any(not item[0] for item in updates):
                     raise ValueError("请先补全 ITF 号码")
@@ -197,7 +234,7 @@ if df is not None and len(df):
                     "问题": "；".join((f"{i['列']}：{i['问题']}" if i["列"] else i["问题"]) for i in its)}
                    for po, its in grouped.items()]
         st.dataframe(pd.DataFrame(gp_rows), width="stretch", hide_index=True)
-    else:
+    elif not cdu_pending:
         st.success("✅ 数据体检通过，未发现问题。")
 
     plan = build_plan(df, selected, cdu_map) if selected else []
@@ -214,7 +251,7 @@ if df is not None and len(df):
             st.info("当前没有待生成项，请检查开关。")
     st.caption("修改数据、生成类型或 CDU 清单后，旧批次将失效；请重新生成。")
     if st.button("🚀 开始生成", type="primary", width="stretch",
-                 disabled=bool(issues) or not plan):
+                 disabled=bool(issues) or not plan or cdu_pending):
         st.session_state.batch = None
         progress = st.progress(0.0)
         try:
@@ -226,7 +263,7 @@ if df is not None and len(df):
 
 fingerprint = input_fingerprint(df, selected, cdu_map)
 batch = st.session_state.batch
-if batch and batch['fingerprint'] != fingerprint:
+if batch and (batch['fingerprint'] != fingerprint or cdu_pending):
     st.session_state.batch = None
     batch = None
     st.info("数据或选项已变化，旧结果已失效，请重新生成。")
