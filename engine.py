@@ -297,7 +297,7 @@ def ensure_name_no_wrap(docx_path, name_text, out_dir, profile, max_mm=34.0, max
 
 
 @st.cache_data
-def build_blank_template():
+def build_blank_template(selected=None):
     from openpyxl import Workbook
     from openpyxl.styles import Font, PatternFill
     from openpyxl.utils import get_column_letter
@@ -306,6 +306,10 @@ def build_blank_template():
     ws = wb.active
     ws.title = "数据源"
     schema = [c for c in MERGED_SCHEMA if c['kind'] != 'formula']
+    from rules import input_columns_for, TYPE_INPUT_GUIDES
+    if selected is not None:
+        visible = input_columns_for(selected)
+        schema = [c for c in schema if c['n'] in visible]
     for i, spec in enumerate(schema, 1):
         col = get_column_letter(i)
         cell = ws.cell(1, i, spec['n'])
@@ -331,6 +335,12 @@ def build_blank_template():
         '制作内盒须确认内盒是否直接接触CDU：Y=是，N=否；留空时尝试匹配已保存设置，未匹配则需在主页面确认。',
         '旧表中的公式结果与命名列会被忽略。体检通过后才能生成。',
     ], 1): notes.cell(i, 1, text)
+    if selected is not None:
+        # Match the selected workflow instead of showing instructions for unused types.
+        notes.delete_rows(1, notes.max_row)
+        for text in ["本模板只包含所选款式相关列；请保持表头不变，号码保留前导 0，无需填写公式。",
+                     "行级开关留空按规则自动，Y=生成，N=不生成。"] + [f"{kind}：{TYPE_INPUT_GUIDES[kind]}" for kind in selected]:
+            notes.append([text])
     notes.column_dimensions['A'].width = 110
     buf = io.BytesIO()
     wb.save(buf)

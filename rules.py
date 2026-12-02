@@ -371,6 +371,41 @@ _DATA_FIELDS = ["产品品名", "产品英文名", "PO号", "总外箱数", "TPN
                 "毛重", "净重", "外箱长", "外箱宽", "外箱高"]
 
 
+# Inputs used by printing, automatic routing, file names and CDU matching.
+INPUT_SELECT_COLS = ["节日logo", "是否要做外箱", "是否要做内盒", "是否需要ITF-UK", "是否需要ITF-CE", "是否要做BD"]
+INPUT_COLUMNS = _DATA_FIELDS + INPUT_SELECT_COLS
+TYPE_INPUTS = {
+    "外箱": [c for c in INPUT_COLUMNS if c not in ("VSN", "是否要做内盒", "是否需要ITF-UK", "是否需要ITF-CE", "是否要做BD")],
+    "内盒": ["产品品名", "产品英文名", "ITF", "category", "EAN", "外箱装量", "内盒装量", "是否要做内盒"],
+    "ITF": ["产品品名", "产品英文名", "PO号", "TPNB", "TPND", "ITF", "外箱装量", "内盒装量", "CEORMSNO", "是否需要ITF-UK", "是否需要ITF-CE"],
+    "BD": ["产品品名", "ITF", "外箱装量", "内盒装量", "是否要做BD"],
+}
+TYPE_INPUT_GUIDES = {
+    "外箱": "必填：产品品名、产品英文名、PO号、总外箱数、category、EAN、外箱装量、毛重、净重、外箱长、外箱宽、外箱高。PO 以 380/520 开头时填 TPNB、TPND；以 999 开头时填 CEORMSNO、SKU。按需填：内盒装量（计算外箱 BD 数量）、ITF（匹配已记忆 CDU 设置）、节日logo。",
+    "内盒": "必填：产品品名、产品英文名、ITF、category、EAN、外箱装量、内盒装量。内外装量相等或内盒装量留空时不生成内盒；有内盒时装量须能整除。填写后在下方确认内盒是否直接接触 CDU，已记忆产品会自动带出。",
+    "ITF": "必填：产品品名、产品英文名、ITF。数量优先使用内盒装量，无内盒则留空并填写外箱装量。PO 以 380/520 开头自动做 UK 版，需填 TPNB、TPND；以 999 开头自动做 CE 版，需填 CEORMSNO。也可用「是否需要ITF-UK / CE」指定版本，此时 PO 可留空。",
+    "BD": "必填：产品品名、14 位数字 ITF、外箱装量、内盒装量。装量须为正整数且能整除；内外装量相等时不生成 BD。无需 BD 的行请将「是否要做BD」填 N。",
+}
+
+
+def input_columns_for(selected):
+    needed = {c for kind in selected for c in TYPE_INPUTS.get(kind, [])}
+    return [c for c in INPUT_COLUMNS if c in needed]
+
+
+def apply_input_edits(base, changes):
+    """Apply editor positions to the full draft, retaining hidden fields on each row."""
+    result = base.copy().reset_index(drop=True)
+    for index, values in changes.get("edited_rows", {}).items():
+        for column, value in values.items():
+            result.loc[int(index), column] = value
+    result = result.drop(index=changes.get("deleted_rows", []))
+    added = changes.get("added_rows", [])
+    if added:
+        result = pd.concat([result, pd.DataFrame(added)], ignore_index=True)
+    return result.fillna("").astype(str).reset_index(drop=True)
+
+
 _REQ_UK = [c for c in _DATA_FIELDS if c not in ("CEORMSNO", "SKU")]   # 380/520：除 CEORMSNO/SKU 外都必填
 
 

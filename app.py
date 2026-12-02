@@ -42,11 +42,7 @@ from rules import CDU_COLS, enrich_row, requested_kinds, safe_str, is_yes, is_ne
 
 # UI（v2：网页粘贴原始数据 + 公式后台化 + CDU 按 ITF 自动匹配）
 # ==========================================
-INPUT_DATA_COLS = ["产品品名", "产品英文名", "PO号", "总外箱数", "TPNB", "TPND", "ITF",
-                   "category", "EAN", "外箱装量", "内盒装量", "CEORMSNO", "SKU", "VSN",
-                   "毛重", "净重", "外箱长", "外箱宽", "外箱高"]
-INPUT_SELECT_COLS = ["节日logo", "是否要做外箱", "是否要做内盒", "是否需要ITF-UK", "是否需要ITF-CE", "是否要做BD"]
-INPUT_COLUMNS = INPUT_DATA_COLS + INPUT_SELECT_COLS
+from rules import INPUT_COLUMNS, TYPE_INPUT_GUIDES, input_columns_for, apply_input_edits
 FESTIVALS = [x[0] for x in TAPE_LOOKUP]
 
 
@@ -66,8 +62,30 @@ def _clean_input_df(df):
     return df.reset_index(drop=True)
 
 
+
+def _save_input_edits():
+    if "input_df" not in st.session_state:
+        return
+    revision = st.session_state.get("input_revision", 0)
+    changes = st.session_state.get(f"input_editor_{revision}", {})
+    st.session_state.input_df = apply_input_edits(st.session_state.input_df, changes)
+    st.session_state.input_revision = revision + 1
+
+
 st.title("📦 Tesco 标贴与纸箱生成系统")
-st.caption("Made By Sherry ｜ 仅供 Suncha 内部使用 ｜ v4 · CDU 记忆确认 + 生产前检查")
+st.caption("Made By Sherry ｜ 仅供 Suncha 内部使用 ｜ v5 · 先选款式，再填数据")
+
+st.markdown("**第一步：选择本次要制作的款式**")
+st.caption("可多选；下方说明和表格会显示所选款式需要的字段。")
+cols = st.columns(4)
+selected = [t for i, t in enumerate(ALL_TYPES)
+            if cols[i].checkbox(TYPE_LABELS[t], value=False, key=f"chk_{t}", on_change=_save_input_edits)]
+visible_columns = input_columns_for(selected)
+if selected:
+    st.markdown("**填写说明**")
+    for kind in selected:
+        st.markdown(f"- **{TYPE_LABELS[kind]}**：{TYPE_INPUT_GUIDES[kind]}")
+    st.caption("号码按文本填写并保留前导 0；数量为正整数，重量和尺寸大于 0，净重不能超过毛重。行级开关留空按规则自动，Y=生成，N=不生成。")
 
 # Load on every rerun so another session's saved products are visible.
 try:
@@ -135,27 +153,37 @@ with st.sidebar:
         st.warning("当前使用本地存储。在 Streamlit Cloud 上，请配置云数据库后再保存长期设置。")
         st.caption(f"已记忆 {len(cdu_map)} 个 ITF；云端重建可能丢失，请导出备份。")
     st.divider()
-    st.download_button("⬇️ 下载空白 Excel 模板（备用）", data=build_blank_template(),
+    st.download_button("⬇️ 下载所选款式 Excel 模板", data=build_blank_template(selected),
+                       disabled=not selected,
                        file_name="Tesco数据源模板.xlsx",
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                        width="stretch")
 
-# ---- 第一步：录入数据 ----
-st.markdown("**第一步：录入数据**（只填原始数据，公式/命名/条码等由系统自动算）")
+if not selected:
+    st.session_state.batch = None
+    st.info("请先选择至少一种款式，选好后显示填写说明和数据表格。")
+    st.stop()
+
+st.markdown("**第二步：填写数据**（公式、命名、条码由系统自动计算）")
 mode = st.radio("录入方式", ["① 粘贴 / 编辑数据（推荐）", "② 上传 Excel"], horizontal=True, label_visibility="collapsed")
 
 df = None
 if mode.startswith("①"):
-    st.caption("可直接从 Excel 复制一整片数据粘贴进来，或逐格填写。右侧几列是人工选择——**留空即按规则自动**"
-               "（外箱默认做、有内盒才做内盒/BD、ITF 按订单国家）；只有明确不做才填 N。")
+    st.caption(f"当前显示 {len(visible_columns)} 列。请按当前表头顺序粘贴；完整旧表请用 Excel 上传。切换款式会保留已填数据，隐藏列不会被清空。")
     if "input_df" not in st.session_state:
         st.session_state.input_df = _empty_input_df()
     yn = ["", "Y", "N"]
     colcfg = {c: st.column_config.SelectboxColumn(c, options=yn, width="small")
               for c in ["是否要做外箱", "是否要做内盒", "是否需要ITF-UK", "是否需要ITF-CE", "是否要做BD"]}
     colcfg["节日logo"] = st.column_config.SelectboxColumn("节日logo", options=[""] + FESTIVALS)
+    for column in INPUT_COLUMNS:
+        if column not in st.session_state.input_df:
+            st.session_state.input_df[column] = ""
+    colcfg.update({c: None for c in st.session_state.input_df.columns if c not in visible_columns})
+    revision = st.session_state.get("input_revision", 0)
     edited = st.data_editor(st.session_state.input_df, num_rows="dynamic",
-                            width="stretch", key="input_editor", column_config=colcfg)
+                            width="stretch", key=f"input_editor_{revision}", column_config=colcfg,
+                            column_order=visible_columns, on_change=_save_input_edits)
     df = _clean_input_df(edited)
     if len(df):
         st.success(f"当前有效数据 {len(df)} 行。")
@@ -165,21 +193,14 @@ else:
         try:
             df = _clean_input_df(pd.read_excel(uploaded, dtype=str))
             st.success(f"读取成功，共 {len(df)} 行。派生字段已按原始数据重新计算。")
+            st.dataframe(df.reindex(columns=visible_columns, fill_value=""), hide_index=True, width="stretch")
         except Exception as exc:
             st.error(f"读取失败，请使用下载的 .xlsx 模板：{exc}")
             df = None
 
-# ---- 第二步：自动体检 + 选类型 + 生成 ----
-selected = []
+# ---- 第三步：自动体检 + 生成 ----
 if df is not None and len(df):
-    # 录入后自动体检（每次编辑实时刷新）；按 PO 合并显示 + 问题格标红
-    st.markdown("**第二步：勾选本次要生成的类型**")
-    cols = st.columns(4)
-    selected = [t for i, t in enumerate(ALL_TYPES)
-                if cols[i].checkbox(TYPE_LABELS[t], value=True, key=f"chk_{t}")]
-
-    if "BD" in selected:
-        st.caption("BD 必填：14 位数字 ITF、外箱装量、内盒装量。装量须为正整数且能整除；无需 BD 的行请将「是否要做BD」填 N。内外装量相等时不生成 BD。")
+    st.markdown("**第三步：检查并生成**")
 
     # Keep confirmation next to production, for pasted rows and Excel uploads alike.
     confirmation_rows = []

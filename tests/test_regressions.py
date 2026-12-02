@@ -31,6 +31,24 @@ class RuleTests(unittest.TestCase):
     def issues(self, row, selected=None):
         return rules.preflight(pd.DataFrame([row]), selected or rules.ALL_TYPES)
 
+    def test_selected_template_and_minimal_inputs(self):
+        for kind in rules.ALL_TYPES:
+            row = {k: v for k, v in sample().items() if k in rules.input_columns_for([kind]) or k == '内盒是否直接接触CDU'}
+            with self.subTest(kind=kind):
+                self.assertEqual(rules.preflight(pd.DataFrame([row]), [kind]), [])
+                wb = load_workbook(io.BytesIO(engine.build_blank_template([kind])))
+                self.assertEqual([c.value for c in wb['数据源'][1]], rules.input_columns_for([kind]))
+        self.assertEqual(set(rules.input_columns_for(['BD', 'ITF'])),
+                         set(rules.input_columns_for(['BD'])) | set(rules.input_columns_for(['ITF'])))
+
+    def test_edit_delete_add_retains_hidden_data_on_correct_row(self):
+        base = pd.DataFrame([sample(毛重='2'), sample(产品品名='保留', 毛重='3')])
+        result = rules.apply_input_edits(base, {'edited_rows': {1: {'内盒装量': '6'}},
+                                              'deleted_rows': [0], 'added_rows': [{'产品品名': '新增'}]})
+        self.assertEqual(result.iloc[0]['毛重'], '3')
+        self.assertEqual(result.iloc[0]['内盒装量'], '6')
+        self.assertEqual(result.iloc[1]['毛重'], '')
+
     def test_valid_uk_and_ce(self):
         self.assertEqual(self.issues(sample()), [])
         self.assertEqual(self.issues(sample(PO号='999123', CEORMSNO='2005101001984', SKU='123456789')), [])
@@ -211,11 +229,72 @@ class PageTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
 
+    def test_choose_first_and_switch_preserves_draft(self):
+        from streamlit.testing.v1 import AppTest
+        at = AppTest.from_file(str(Path(__file__).resolve().parents[1] / 'app.py')).run()
+        self.assertFalse(at.exception)
+        self.assertFalse(at.radio)
+        at.checkbox(key='chk_BD').check().run()
+        self.assertTrue(at.radio)
+        at.session_state['input_editor_0'] = {'edited_rows': {0: {'产品品名': '测试', 'ITF': '05063638227053', '外箱装量': '12', '内盒装量': '4'}}, 'added_rows': [], 'deleted_rows': []}
+        at.run()
+        self.assertFalse(at.exception)
+        # AppTest does not send data-editor change events; submit the delta with selection.
+        at.session_state['input_editor_0'] = {'edited_rows': {0: {'产品品名': '测试', 'ITF': '05063638227053', '外箱装量': '12', '内盒装量': '4'}}, 'added_rows': [], 'deleted_rows': []}
+        at.checkbox(key='chk_BD').uncheck().run()
+        self.assertFalse(at.radio)
+        at.checkbox(key='chk_ITF').check().run()
+        self.assertEqual(at.session_state['input_df'].iloc[0]['ITF'], '05063638227053')
+        self.assertFalse(at.exception)
+        editor = next(t for t in at.dataframe if '产品品名' in t.value.columns)
+        self.assertEqual(list(editor.proto.column_order), rules.input_columns_for(['ITF']))
+        self.assertTrue(json.loads(editor.proto.columns)['毛重']['hidden'])
+
+    def test_sidebar_cdu_table_add_edit_and_reopen(self):
+        from streamlit.testing.v1 import AppTest
+        import cdu_store
+        app = str(Path(__file__).resolve().parents[1] / 'app.py')
+        at = AppTest.from_file(app).run()
+        self.assertFalse(at.exception)
+        self.assertFalse(any('CDU' in u.label for u in at.get('file_uploader')))
+        first, second = '05063638227053', '05063446647500'
+        at.session_state['cdu_table_editor'] = {'edited_rows': {}, 'added_rows': [dict(zip(rules.CDU_COLS, [first, 'N', 'Y']))], 'deleted_rows': []}
+        next(b for b in at.button if b.label == '保存 CDU 表格').click().run()
+        self.assertFalse(at.exception)
+        self.assertEqual(cdu_store.load_settings()[first], ('N', 'Y'))
+        # Another session creates a product. Saving this draft must not overwrite it.
+        cdu_store.save_settings(pd.DataFrame([[second, 'Y', 'N']], columns=rules.CDU_COLS))
+        at.session_state['cdu_table_editor'] = {'edited_rows': {0: {'内盒接触CDU': 'N'}}, 'added_rows': [], 'deleted_rows': []}
+        next(b for b in at.button if b.label == '保存 CDU 表格').click().run()
+        self.assertFalse(at.exception)
+        self.assertEqual(cdu_store.load_settings(), {first: ('N', 'N'), second: ('Y', 'N')})
+        reopened = AppTest.from_file(app).run()
+        self.assertEqual(len(reopened.session_state['cdu_table_base']), 2)
+        self.assertFalse(reopened.exception)
+
+    def test_sidebar_cdu_invalid_and_unsaved_edits_block_generation(self):
+        from streamlit.testing.v1 import AppTest
+        import cdu_store
+        app = str(Path(__file__).resolve().parents[1] / 'app.py')
+        for values in [['', 'N', 'Y'], ['123', 'N', 'Y'], ['05063638227053', 'N', 'Y']]:
+            at = AppTest.from_file(app)
+            for kind in rules.ALL_TYPES: at.session_state[f'chk_{kind}'] = True
+            at.session_state['input_df'] = pd.DataFrame([sample()])
+            at.run()
+            at.session_state['cdu_table_editor'] = {'edited_rows': {}, 'added_rows': [dict(zip(rules.CDU_COLS, values))], 'deleted_rows': []}
+            at.run()
+            self.assertFalse(at.exception)
+            self.assertTrue(next(b for b in at.button if b.label == '🚀 开始生成').disabled)
+            self.assertEqual(cdu_store.load_settings(), {})
+            if values[0] != '05063638227053':
+                self.assertTrue(next(b for b in at.button if b.label == '保存 CDU 表格').disabled)
+
     def test_cdu_save_and_new_session_automatic_match(self):
         from streamlit.testing.v1 import AppTest
         import cdu_store
         app = str(Path(__file__).resolve().parents[1] / 'app.py')
         at = AppTest.from_file(app)
+        for kind in rules.ALL_TYPES: at.session_state[f'chk_{kind}'] = True
         at.session_state['input_df'] = pd.DataFrame([sample(内盒是否直接接触CDU='')])
         at.run()
         self.assertFalse(at.exception)
@@ -231,6 +310,7 @@ class PageTests(unittest.TestCase):
         self.assertFalse(at.exception)
         self.assertEqual(cdu_store.load_settings()[sample()['ITF']], ('', 'Y'))
         reopened = AppTest.from_file(app)
+        for kind in rules.ALL_TYPES: reopened.session_state[f'chk_{kind}'] = True
         reopened.session_state['input_df'] = pd.DataFrame([sample(内盒是否直接接触CDU='')])
         reopened.run()
         self.assertFalse(reopened.exception)
@@ -241,6 +321,7 @@ class PageTests(unittest.TestCase):
     def test_bd_only_missing_inputs_disable_generate(self):
         from streamlit.testing.v1 import AppTest
         at = AppTest.from_file(str(Path(__file__).resolve().parents[1] / 'app.py')).run()
+        for kind in rules.ALL_TYPES: at.session_state[f'chk_{kind}'] = True
         at.session_state['input_df'] = pd.DataFrame([{'产品品名': '收纳盒', 'PO号': '380123'}])
         at.run()
         for kind in ['外箱', '内盒', 'ITF']:
@@ -255,6 +336,7 @@ class PageTests(unittest.TestCase):
         from streamlit.testing.v1 import AppTest
         at=AppTest.from_file(str(Path(__file__).resolve().parents[1]/'app.py')).run()
         self.assertFalse(at.exception)
+        for kind in rules.ALL_TYPES: at.session_state[f'chk_{kind}'] = True
         at.session_state['input_df']=pd.DataFrame([sample(内盒装量='0')])
         at.run()
         self.assertFalse(at.exception)
@@ -267,6 +349,24 @@ class PageTests(unittest.TestCase):
 
 
 class CduStoreTests(unittest.TestCase):
+    def test_neon_psql_copy_is_normalized_without_executing(self):
+        import cdu_store
+        url = 'postgresql://user:password@example/db?sslmode=require'
+        for value in [url, '  ' + url + '  ', "psql '" + url + "'", '"' + url + '"']:
+            self.assertEqual(cdu_store._connection_url(value), url)
+        for value in ["psql '" + url, "psql '" + url + "' ; echo unsafe", 'https://example/db', 'postgresql://host/db bad']:
+            with self.assertRaises(cdu_store.StorageError) as raised:
+                cdu_store._connection_url(value)
+            self.assertNotIn('password', str(raised.exception))
+
+    def test_diagnostics_never_echo_driver_secrets(self):
+        import cdu_store
+        for message, code in [('password authentication failed secret', 'AUTH'), ('permission denied secret', 'PERMISSION'), ('could not translate host secret', 'DNS'), ('connection timeout secret', 'NETWORK'), ('unexpected secret', 'UNKNOWN')]:
+            error = cdu_store._safe_error(RuntimeError(message))
+            self.assertIn('CDU-' + code, error)
+            self.assertNotIn('secret', error)
+        self.assertIn('CDU-DRIVER', cdu_store._safe_error(ImportError('secret')))
+
     def test_cloud_storage_selection_and_parameterized_writes(self):
         import cdu_store
         db = MagicMock()
